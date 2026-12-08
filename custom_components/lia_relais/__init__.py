@@ -16,6 +16,7 @@ from homeassistant.core import HomeAssistant
 from .coeur.cles import charger_ou_creer
 from .coeur.module import Module
 from .coeur.reglages import url_ha
+from .coeur.reglages import url_matter as url_matter_de
 from .const import CONF_JETON, CONF_RELAIS, FICHIER_CLE
 from .maj import programmer
 
@@ -45,13 +46,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-def url_matter(hass: HomeAssistant):
-    """L'adresse du serveur Matter qu'utilise l'intégration Matter de HA (son entrée, `url`) ; None sans elle."""
-    for e in hass.config_entries.async_entries("matter"):
-        url = e.data.get("url")
-        if isinstance(url, str) and url:
-            return url
-    return None
+def url_matter(hass: HomeAssistant) -> str:
+    """Le serveur Matter de la maison : celui de l'intégration Matter de HA, sinon celui de l'hôte (08/12)."""
+    return url_matter_de([e.data.get("url") for e in hass.config_entries.async_entries("matter")])
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
