@@ -33,6 +33,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         url_ha=url_ha(hass.http.server_port, tls),
         cle=cle,
         verifier_tls_ha=not tls,
+        # Le serveur Matter de la maison (07/12) : celui de l'intégration Matter de HA, relu à chaque session.
+        url_matter=lambda: url_matter(hass),
     )
     entry.runtime_data = module
     # Une tâche de fond liée à l'entrée : HA l'arrête quand on retire ou recharge l'intégration.
@@ -41,6 +43,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Chaque nuit, la version publiée s'installe seule (`maj.py`).
     programmer(hass, entry)
     return True
+
+
+def url_matter(hass: HomeAssistant):
+    """L'adresse du serveur Matter qu'utilise l'intégration Matter de HA (son entrée, `url`) ; None sans elle."""
+    for e in hass.config_entries.async_entries("matter"):
+        url = e.data.get("url")
+        if isinstance(url, str) and url:
+            return url
+    return None
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
