@@ -6,7 +6,15 @@ Le déroulé est celui de `Controle.kt` (lot 1) :
    le message 1 de la poignée de main ; la maison demande à son `Autorisation`, répond ;
 3. acceptée, la session s'ouvre vers Home Assistant (`url_ha`, le WebSocket de HA) et relaie dans les
    deux sens : un message de HA = un message chiffré ;
-4. la ligne de contrôle revient seule si elle tombe : 1 s, puis le double, `attente_max` au plus.
+4. la ligne de contrôle revient seule si elle tombe : 1 s, puis le double, `attente_max` au plus ;
+   REFUSÉE par le relais (17/12), elle attend bien plus longtemps (`prochaine_attente`) : le relais accepte
+   la WebSocket puis la ferme avec un code (4401 jeton inconnu, 4426 version, 4429 trop de connexions).
+   Avant, le module prenait ce refus pour une ligne « ouverte » et repartait à 1 s, sans fin (~20 essais
+   par minute au relais des clients, d'un module au jeton mort). « Connecté » n'est vrai qu'une fois la
+   ligne TENUE (`delai_connecte`) ou un premier message du relais reçu : le refus arrive après l'ouverture.
+   MAISON RETIRÉE (18/12) : quand le relais dit `fin` « maison retirée » (le cloud est certain : maison
+   effacée, module retiré, plus aucun membre), le module S'ARRÊTE pour de bon et le dit (`probleme`, sur
+   l'entité) ; il ne repart qu'avec une réinscription (nouveaux réglages) ou un redémarrage.
 
 LA SESSION WEB (15/11, « tout doit marcher dehors ») : l'historique, les caméras, l'écriture des
 scènes passent par l'API web de HA, pas par sa WebSocket. Le téléphone ouvre pour cela une session
@@ -73,12 +81,55 @@ DELAIS_WEB = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=60)
 # Le serveur Matter : 10 s pour le joindre.
 DELAI_MATTER = 10.0
 
+# LES ATTENTES APRÈS UN REFUS DU RELAIS (17/12). Un jeton refusé ne redevient bon que par une
+# réinscription, qui RELANCE le module (add-on redémarré, intégration rechargée) : l'attente repart alors
+# de zéro ; inutile de frapper entre-temps. Une version refusée attend la mise à jour du module.
+ATTENTE_REFUS = 60.0
+ATTENTE_REFUS_MAX = 30 * 60.0
+ATTENTE_VERSION = 6 * 3600.0
+# Une ligne tenue si longtemps était une vraie ligne : sa coupure repart à 1 s, comme avant la 0.4.3.
+# 2 s, pas 60 (banc du 18/12) : à 60 s, une maison coupée plusieurs fois de suite (relais redémarré, réseau
+# qui flanche) revenait de plus en plus lentement (0,9 puis 1,6, 3,7, 7,8, 15,5 s). Un refus ou une ligne
+# fermée tout de suite (1013 cloud indisponible) tombe en quelques millisecondes : il double toujours.
+DUREE_STABLE = 2.0
+# Le relais juge le jeton après l'ouverture (et demande au cloud, 5 s au plus) : « connecté » après ce délai.
+DELAI_CONNECTE = 8.0
+# Les codes de fermeture qui disent un REFUS (pas une coupure).
+REFUS = (controle.NON_AUTORISE, controle.MAISON_INCONNUE, controle.TROP_DE_DEMANDES)
+
+
+def prochaine_attente(code: Optional[int], duree: float, precedente: Optional[float], *,
+                      attente_max: float, attente_refus: float = ATTENTE_REFUS,
+                      attente_refus_max: float = ATTENTE_REFUS_MAX, attente_version: float = ATTENTE_VERSION,
+                      duree_stable: float = DUREE_STABLE) -> float:
+    """L'attente avant le prochain essai, d'après la façon dont la ligne s'est fermée.
+
+    `code` : le code de fermeture (None : pas de ligne, réseau) ; `duree` : combien de temps elle a tenu ;
+    `precedente` : l'attente du tour d'avant (None : premier essai, ou après une vraie ligne).
+    """
+    if code == controle.VERSION_REFUSEE:
+        return attente_version
+    if code in REFUS:
+        if precedente is None or precedente < attente_refus:
+            return attente_refus
+        return min(precedente * 2, attente_refus_max)
+    if precedente is None or duree >= duree_stable:
+        return min(1.0, attente_max)
+    return min(precedente * 2, attente_max)
+
+
+# Ce que l'entité dit d'une maison retirée (18/12) : lu par une personne, dans HA.
+PROBLEME_MAISON_RETIREE = "Maison retirée de Lia : réinscrivez-la depuis l'app"
+
 
 class Module:
     def __init__(self, *, relais: str, jeton: str, url_ha: str, cle: PaireDeCles,
                  autorisation: Autorisation = ToutAccepter(), attente_max: float = 60.0,
                  delai_poignee: float = 30.0, verifier_tls_ha: bool = True,
-                 url_matter: Union[None, str, Callable[[], Optional[str]]] = None):
+                 url_matter: Union[None, str, Callable[[], Optional[str]]] = None,
+                 attente_refus: float = ATTENTE_REFUS, attente_refus_max: float = ATTENTE_REFUS_MAX,
+                 attente_version: float = ATTENTE_VERSION, duree_stable: float = DUREE_STABLE,
+                 delai_connecte: float = DELAI_CONNECTE):
         # `verifier_tls_ha` : à False seulement quand HA sert en https sur 127.0.0.1 (lot 6) — son
         # certificat porte son nom de dehors, pas 127.0.0.1 ; la ligne ne quitte pas la machine.
         self._ssl_ha = None if verifier_tls_ha else False
@@ -93,8 +144,12 @@ class Module:
         self._cle = cle
         self._autorisation = autorisation
         self._attente_max = attente_max
+        self._attentes = dict(attente_refus=attente_refus, attente_refus_max=attente_refus_max,
+                              attente_version=attente_version, duree_stable=duree_stable)
+        self._delai_connecte = delai_connecte
         self._delai_poignee = delai_poignee
         self._connecte = False
+        self._retiree = False
         self._arret = asyncio.Event()
         self._sessions: Set[asyncio.Task] = set()
         self._http: Optional[aiohttp.ClientSession] = None
@@ -104,6 +159,11 @@ class Module:
     def connecte(self) -> bool:
         """La ligne de contrôle est ouverte."""
         return self._connecte
+
+    @property
+    def probleme(self) -> Optional[str]:
+        """Ce qui arrête le module, en mots d'humain, pour l'entité de HA ; None s'il tourne."""
+        return PROBLEME_MAISON_RETIREE if self._retiree else None
 
     @property
     def cle_publique(self) -> bytes:
@@ -118,26 +178,35 @@ class Module:
         # Aucun cookie gardé : un cookie posé par HA pour un téléphone ne doit jamais partir avec
         # l'appel d'un autre.
         self._http = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
-        attente = 1.0
+        attente: Optional[float] = None
+        boucle = asyncio.get_running_loop()
         try:
             while not self._arret.is_set():
-                ouverte = False
+                code: Optional[int] = None
+                debut = boucle.time()
                 try:
-                    ouverte = await self._ligne_de_controle()
+                    code = await self._ligne_de_controle()
                 except asyncio.CancelledError:
                     raise
-                except Exception as e:  # le relais refuse, le réseau tombe : on réessaie, sans planter
+                except aiohttp.WSServerHandshakeError as e:  # un refus en HTTP, avant la WebSocket
+                    code = controle.NON_AUTORISE if e.status in (401, 403) else None
+                    JOURNAL.warning("ligne de contrôle refusée : HTTP %s", e.status)
+                except Exception as e:  # le réseau tombe : on réessaie, sans planter
                     JOURNAL.warning("ligne de contrôle fermée : %s", type(e).__name__)
                 self._connecte = False
-                if ouverte:
-                    attente = 1.0
                 if self._arret.is_set():
                     break
+                if self._retiree:
+                    JOURNAL.warning("maison retirée de Lia : le module s'arrête ; réinscrivez la maison depuis l'app")
+                    break
+                attente = prochaine_attente(code, boucle.time() - debut, attente, attente_max=self._attente_max,
+                                            **self._attentes)
+                if code in REFUS or code == controle.VERSION_REFUSEE:
+                    JOURNAL.warning("le relais refuse la ligne (%s) : prochain essai dans %.0f s", code, attente)
                 try:
-                    await asyncio.wait_for(self._arret.wait(), timeout=min(attente, self._attente_max))
+                    await asyncio.wait_for(self._arret.wait(), timeout=attente)
                 except asyncio.TimeoutError:
                     pass
-                attente = min(attente * 2, self._attente_max)
         finally:
             self._connecte = False
             for t in list(self._sessions):
@@ -150,25 +219,45 @@ class Module:
         if self._ws_controle is not None:
             await self._ws_controle.close()
 
-    async def _ligne_de_controle(self) -> bool:
+    async def _ligne_de_controle(self) -> Optional[int]:
+        """Tient la ligne de contrôle ; rend son code de fermeture (None s'il n'y en a pas)."""
         async with self._http.ws_connect(self._relais + controle.CHEMIN_MAISON, headers=self._entetes(),
                                          heartbeat=controle.PING_SECONDES, max_msg_size=64 * 1024) as ws:
             self._ws_controle = ws
             await ws.send_str(controle.encoder(controle.Bonjour()))
-            self._connecte = True
             JOURNAL.info("ligne de contrôle ouverte")
-            async for msg in ws:
-                if msg.type != WSMsgType.TEXT:
-                    break
-                m = controle.lire(msg.data)
-                if isinstance(m, controle.DemandeDeSession):
-                    t = asyncio.create_task(self._session(m.id))
-                    self._sessions.add(t)
-                    t.add_done_callback(self._sessions.discard)
-                elif isinstance(m, controle.Fin):
-                    JOURNAL.info("le relais ferme la ligne : %s", m.raison)
-                    break
-            return True
+            # Le relais refuse APRÈS l'ouverture : « connecté » seulement une fois la ligne tenue.
+            tenue = asyncio.create_task(self._tenir(ws))
+            try:
+                fin = await self._lire_le_relais(ws)
+            finally:
+                tenue.cancel()
+            # Un `fin` précède la fermeture en 4401 : c'est un refus, même si on raccroche avant de la lire.
+            return controle.NON_AUTORISE if fin else ws.close_code
+
+    async def _tenir(self, ws) -> None:
+        await asyncio.sleep(self._delai_connecte)
+        if not ws.closed:
+            self._connecte = True
+
+    async def _lire_le_relais(self, ws) -> bool:
+        """Lit la ligne de contrôle ; vrai si le relais l'a fermée par un `fin` (jeton retiré, compte inactif)."""
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                break
+            m = controle.lire(msg.data)
+            if isinstance(m, controle.DemandeDeSession):
+                # Une demande du relais : il a accepté la ligne.
+                self._connecte = True
+                t = asyncio.create_task(self._session(m.id))
+                self._sessions.add(t)
+                t.add_done_callback(self._sessions.discard)
+            elif isinstance(m, controle.Fin):
+                JOURNAL.info("le relais ferme la ligne : %s", m.raison)
+                self._connecte = False
+                self._retiree = m.raison == controle.RAISON_MAISON_RETIREE
+                return True
+        return False
 
     async def _session(self, id_session: str) -> None:
         try:

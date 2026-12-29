@@ -15,6 +15,10 @@ VERSION_REFUSEE = 4426
 TROP_DE_DEMANDES = 4429
 MAISON_HORS_LIGNE = 4503
 
+# La raison d'un `fin` quand le cloud est CERTAIN que la maison n'existe plus pour Lia (18/12, `Controle.kt`) :
+# le module s'arrête pour de bon, jusqu'à une réinscription ou un redémarrage.
+RAISON_MAISON_RETIREE = "maison retirée"
+
 _ID = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 
 

@@ -39,4 +39,4 @@ class LigneDeDehors(BinarySensorEntity):
     @property
     def extra_state_attributes(self):
         # La clé publique, `appels_web` et la version : les mêmes que l'add-on (`coeur/entite.py`).
-        return attributs_du_module(self._module.cle_publique, self._version)
+        return attributs_du_module(self._module.cle_publique, self._version, self._module.probleme)
